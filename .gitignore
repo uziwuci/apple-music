@@ -1,0 +1,26 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+.vscode/
+
+# Node / Cloudflare Worker
+node_modules/
+worker/node_modules/
+worker/.wrangler/
+worker/.dev.vars
+worker/dist/
+
+# Android / Gradle
+build/
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+android/.cxx/
+*.jks
+*.keystore
+*.apk
+*.aab
