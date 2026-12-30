@@ -39,3 +39,12 @@ CREATE TABLE IF NOT EXISTS sync_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sync_logs_synced_at ON sync_logs (synced_at DESC);
+
+-- v2.0.0 本地推送幂等去重表（Worker 运行时亦会自动建表，无需手动迁移旧库）
+CREATE TABLE IF NOT EXISTS scrobble_dedup (
+  client_event_id TEXT PRIMARY KEY,
+  played_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scrobble_dedup_played_at ON scrobble_dedup (played_at DESC);

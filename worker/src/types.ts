@@ -5,7 +5,7 @@ export interface Env {
 
 export type StatsRange = 'week' | 'month' | 'year' | 'all';
 export type SortBy = 'plays' | 'duration';
-export type SyncTriggerType = 'cron' | 'manual';
+export type SyncTriggerType = 'scrobble' | 'cron' | 'manual';
 export type SyncStatusType = 'success' | 'error' | 'token_expired';
 
 export interface PlayHistoryRow {
@@ -62,14 +62,24 @@ export interface AppSettings {
   lastSnapshotIds: string[];
 }
 
-export interface ParsedTrack {
-  trackId: string;
+export interface ScrobbleEventInput {
+  clientEventId: string;
   trackName: string;
   artistName: string;
   albumName: string;
-  artworkUrl: string;
   durationMs: number;
-  genre: string;
+  playedMs: number;
+  playedAt: number;
+}
+
+export interface ScrobbleResponse {
+  ok: boolean;
+  receivedCount: number;
+  insertedCount: number;
+  duplicateCount: number;
+  skippedCount: number;
+  latestTracks: string[];
+  message: string;
 }
 
 export interface TopTrackStat {
@@ -133,16 +143,6 @@ export interface StatsResponse {
   trend: TrendPoint[];
   hourlyDistribution: HourlyPoint[];
   syncStatus: SyncStatusSummary;
-}
-
-export interface SyncResult {
-  ok: boolean;
-  status: SyncStatusType;
-  httpCode: number;
-  newTracksCount: number;
-  latestTracks: string[];
-  message: string;
-  syncedAt: number;
 }
 
 export interface ImportResult {

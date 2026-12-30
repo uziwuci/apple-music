@@ -1,6 +1,6 @@
 {
   "name": "apple-music-stats-worker",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,8 +8,8 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "db:init:local": "wrangler d1 execute apple-music-stats-db --local --file=./schema.sql",
-    "db:init:remote": "wrangler d1 execute apple-music-stats-db --remote --file=./schema.sql"
+    "db:init:local": "wrangler d1 execute apple-music-stats --local --file=./schema.sql",
+    "db:init:remote": "wrangler d1 execute apple-music-stats --remote --file=./schema.sql"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250214.0",

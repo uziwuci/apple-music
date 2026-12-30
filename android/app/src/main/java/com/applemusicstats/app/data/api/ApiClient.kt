@@ -6,9 +6,11 @@ import com.applemusicstats.app.data.model.DeleteHistoryResponse
 import com.applemusicstats.app.data.model.HistoryResponse
 import com.applemusicstats.app.data.model.ImportResponse
 import com.applemusicstats.app.data.model.RankingSort
+import com.applemusicstats.app.data.model.ScrobbleBatchRequest
+import com.applemusicstats.app.data.model.ScrobbleEvent
+import com.applemusicstats.app.data.model.ScrobbleResponse
 import com.applemusicstats.app.data.model.StatsRange
 import com.applemusicstats.app.data.model.StatsResponse
-import com.applemusicstats.app.data.model.SyncResponse
 import com.applemusicstats.app.data.model.UpdateConfigRequest
 import com.applemusicstats.app.data.model.UpdateConfigResponse
 import com.applemusicstats.app.data.prefs.ConnectionSettings
@@ -189,13 +191,14 @@ class ApiClient(
         return json.decodeFromString(raw)
     }
 
-    suspend fun triggerSync(): SyncResponse {
+    suspend fun scrobbleEvents(events: List<ScrobbleEvent>): ScrobbleResponse {
         val settings = requireSettings()
-        val url = buildUrl(settings, "/api/sync")
+        val url = buildUrl(settings, "/api/scrobble")
+        val bodyStr = json.encodeToString(ScrobbleBatchRequest(events = events))
         val req = Request.Builder()
             .url(url)
             .header("X-API-Key", settings.apiSecret)
-            .post("{}".toRequestBody(jsonMediaType))
+            .post(bodyStr.toRequestBody(jsonMediaType))
             .build()
         val raw = executeRaw(req)
         return json.decodeFromString(raw)

@@ -1,4 +1,3 @@
-import { syncAppleMusic } from './appleMusic.ts';
 import {
   deletePlayHistoryById,
   exportAllPlayHistory,
@@ -9,6 +8,7 @@ import {
   setConfigValues,
 } from './db.ts';
 import { importPlayHistory } from './importer.ts';
+import { ingestScrobbleEvents, parseScrobblePayload } from './scrobble.ts';
 import { getListeningStats } from './stats.ts';
 import type { Env, SortBy, StatsRange } from './types.ts';
 
@@ -22,7 +22,11 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Headers': 'Content-Type, X-API-Key',
 };
 
-function jsonResponse(data: unknown, status: number = 200, extraHeaders?: Record<string, string>): Response {
+function jsonResponse(
+  data: unknown,
+  status: number = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
@@ -60,6 +64,24 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
   const { pathname } = url;
   const method = request.method.toUpperCase();
+
+  // POST /api/scrobble - v2.0.0 Android local MediaSession scrobble ingestion (single or batch)
+  if (method === 'POST' && pathname === '/api/scrobble') {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return jsonResponse({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const events = parseScrobblePayload(body);
+    if (events.length === 0) {
+      return jsonResponse({ error: 'No valid scrobble events provided' }, 400);
+    }
+
+    const result = await ingestScrobbleEvents(env.DB, events);
+    return jsonResponse(result, 200);
+  }
 
   // GET /api/stats?range=week|month|year|all&sort=plays|duration
   if (method === 'GET' && pathname === '/api/stats') {
@@ -101,6 +123,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       getRecentSyncLogs(env.DB, 20),
     ]);
     return jsonResponse({
+      mode: 'scrobble',
+      version: '2.0.0',
       hasDevToken: settings.appleDevToken.length > 0,
       devTokenPreview: maskToken(settings.appleDevToken),
       hasUserToken: settings.appleUserToken.length > 0,
@@ -121,16 +145,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
     }
 
     const updates: Record<string, string> = {};
-
-    const rawDevToken = body.appleDevToken ?? body.apple_dev_token;
-    if (typeof rawDevToken === 'string' && rawDevToken.trim().length > 0) {
-      updates.apple_dev_token = rawDevToken.replace(/^Bearer\s+/i, '').trim();
-    }
-
-    const rawUserToken = body.appleUserToken ?? body.apple_user_token;
-    if (typeof rawUserToken === 'string' && rawUserToken.trim().length > 0) {
-      updates.apple_user_token = rawUserToken.trim();
-    }
 
     const rawLang = body.apiLang ?? body.api_lang;
     if (typeof rawLang === 'string' && rawLang.trim().length > 0) {
@@ -157,19 +171,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
     const updatedSettings = await getAppSettings(env.DB);
     return jsonResponse({
       ok: true,
-      hasDevToken: updatedSettings.appleDevToken.length > 0,
-      devTokenPreview: maskToken(updatedSettings.appleDevToken),
-      hasUserToken: updatedSettings.appleUserToken.length > 0,
-      userTokenPreview: maskToken(updatedSettings.appleUserToken),
+      mode: 'scrobble',
       apiLang: updatedSettings.apiLang,
       timezoneOffset: updatedSettings.timezoneOffset,
     });
-  }
-
-  // POST /api/sync
-  if (method === 'POST' && pathname === '/api/sync') {
-    const result = await syncAppleMusic(env, 'manual');
-    return jsonResponse(result, 200);
   }
 
   // GET /api/export
@@ -177,7 +182,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
     const tracks = await exportAllPlayHistory(env.DB);
     return jsonResponse(
       {
-        version: 1,
+        version: 2,
         exportedAt: Date.now(),
         count: tracks.length,
         tracks,
@@ -217,7 +222,12 @@ const worker: ExportedHandler<Env> = {
 
     const url = new URL(request.url);
     if (url.pathname === '/' || url.pathname === '/health') {
-      return jsonResponse({ service: 'apple-music-stats-worker', status: 'ok' });
+      return jsonResponse({
+        service: 'apple-music-stats-worker',
+        version: '2.0.0',
+        mode: 'scrobble',
+        status: 'ok',
+      });
     }
 
     if (url.pathname.startsWith('/api/')) {
@@ -233,14 +243,6 @@ const worker: ExportedHandler<Env> = {
     }
 
     return jsonResponse({ error: 'Not Found' }, 404);
-  },
-
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(
-      syncAppleMusic(env, 'cron').catch((err) => {
-        console.error('Scheduled sync failed:', err);
-      }),
-    );
   },
 };
 

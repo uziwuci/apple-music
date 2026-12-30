@@ -18,6 +18,7 @@ class MainActivity : ComponentActivity() {
                 AppleMusicStatsRoot(
                     settingsRepository = app.settingsRepository,
                     apiClient = app.apiClient,
+                    scrobbleRepository = app.scrobbleRepository,
                 )
             }
         }

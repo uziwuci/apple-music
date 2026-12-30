@@ -51,7 +51,6 @@ import com.applemusicstats.app.ui.components.HourlyDistributionChart
 import com.applemusicstats.app.ui.components.MetricCard
 import com.applemusicstats.app.ui.components.RankBadge
 import com.applemusicstats.app.ui.components.SectionCard
-import com.applemusicstats.app.ui.components.TokenExpiredBanner
 import com.applemusicstats.app.ui.components.TrackArtwork
 import com.applemusicstats.app.ui.components.TrendBarChart
 import com.applemusicstats.app.util.Formatters
@@ -157,7 +156,6 @@ fun StatsScreen(
     viewModel: StatsViewModel,
     refreshSignal: Int,
     onNavigateToSettings: () -> Unit,
-    onOpenTokenWebView: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
@@ -181,12 +179,6 @@ fun StatsScreen(
                 StatsHeader(
                     lastSyncedAt = state.stats?.syncStatus?.lastSyncedAt,
                 )
-            }
-
-            if (state.stats?.syncStatus?.tokenExpired == true) {
-                item {
-                    TokenExpiredBanner(onRenewClick = onOpenTokenWebView)
-                }
             }
 
             item {
@@ -225,7 +217,7 @@ fun StatsScreen(
                                     style = MaterialTheme.typography.titleLarge,
                                 )
                                 Text(
-                                    text = "请先在「设置」页填写你的 Cloudflare Worker 地址与 API_SECRET，并一键提取 Apple Music Token。",
+                                    text = "请先在「设置」页填写你的 Cloudflare Worker 地址与 API_SECRET，并开启通知使用权即可自动统计 Apple Music 听歌数据。",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

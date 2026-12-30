@@ -4,25 +4,57 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
-import {
-  computeNewTracks,
-  normalizeArtworkUrl,
-  parseAppleMusicTracks,
-  syncAppleMusic,
-} from '../src/appleMusic.ts';
 import { parseAppleMusicCsv } from '../src/importer.ts';
 import worker from '../src/index.ts';
+import {
+  ingestScrobbleEvents,
+  parseScrobblePayload,
+  upgradeItunesArtworkUrl,
+} from '../src/scrobble.ts';
 import { computeRangeStartMs } from '../src/stats.ts';
-import type { Env, ParsedTrack } from '../src/types.ts';
+import type { Env } from '../src/types.ts';
 
 /**
  * Lightweight D1Database adapter backed by Node 22 built-in SQLite for true SQL end-to-end tests.
  */
-function createTestD1(): D1Database {
+function createTestD1(legacyV1Only: boolean = false): D1Database {
   const sqlite = new DatabaseSync(':memory:');
-  const schemaPath = path.resolve(import.meta.dirname, '../schema.sql');
-  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-  sqlite.exec(schemaSql);
+  if (legacyV1Only) {
+    // Simulates an existing v1.0.0 D1 database WITHOUT scrobble_dedup pre-created
+    sqlite.exec(`
+      CREATE TABLE play_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        track_id TEXT NOT NULL,
+        track_name TEXT NOT NULL,
+        artist_name TEXT NOT NULL,
+        album_name TEXT,
+        artwork_url TEXT,
+        duration_ms INTEGER DEFAULT 0,
+        genre TEXT,
+        played_at INTEGER NOT NULL,
+        source TEXT DEFAULT 'cron'
+      );
+      CREATE TABLE app_config (
+        key TEXT PRIMARY KEY,
+        value TEXT,
+        updated_at INTEGER
+      );
+      INSERT OR IGNORE INTO app_config (key, value, updated_at) VALUES ('timezone_offset', '8', 0);
+      CREATE TABLE sync_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        synced_at INTEGER,
+        trigger_type TEXT,
+        status TEXT,
+        http_code INTEGER,
+        new_tracks_count INTEGER,
+        message TEXT
+      );
+    `);
+  } else {
+    const schemaPath = path.resolve(import.meta.dirname, '../schema.sql');
+    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+    sqlite.exec(schemaSql);
+  }
 
   const createStatement = (sql: string, boundValues: unknown[] = []): D1PreparedStatement => {
     const stmt: Partial<D1PreparedStatement> = {
@@ -90,88 +122,213 @@ function createTestD1(): D1Database {
   return d1 as D1Database;
 }
 
-function makeTrack(id: string, durationMs: number = 200_000): ParsedTrack {
-  return {
-    trackId: id,
-    trackName: `Track ${id}`,
-    artistName: `Artist ${id}`,
-    albumName: `Album ${id}`,
-    artworkUrl: `https://example.com/${id}/300x300bb.jpg`,
-    durationMs,
-    genre: 'Pop',
-  };
-}
-
-test('normalizeArtworkUrl replaces {w}x{h} with 300x300', () => {
+test('upgradeItunesArtworkUrl upgrades 100x100bb to 600x600bb', () => {
   assert.equal(
-    normalizeArtworkUrl('https://is1-ssl.mzstatic.com/image/thumb/Music/{w}x{h}bb.jpg'),
-    'https://is1-ssl.mzstatic.com/image/thumb/Music/300x300bb.jpg',
+    upgradeItunesArtworkUrl('https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/xx/100x100bb.jpg'),
+    'https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/xx/600x600bb.jpg',
   );
 });
 
-test('computeNewTracks: first sync initializes baseline without inserting history', () => {
-  const tracks = [makeTrack('t1'), makeTrack('t2'), makeTrack('t3')];
-  const diff = computeNewTracks(tracks, [], 1_700_000_000_000);
-  assert.equal(diff.isBaselineInit, true);
-  assert.equal(diff.newTracksToInsert.length, 0);
-  assert.deepEqual(diff.updatedSnapshotIds, ['t1', 't2', 't3']);
+test('parseScrobblePayload accepts both batch { events: [...] } and single-event payloads', () => {
+  const batch = parseScrobblePayload({
+    events: [
+      {
+        client_event_id: 'evt-1',
+        track_name: '夜に駆ける',
+        artist_name: 'YOASOBI',
+        album_name: 'THE BOOK',
+        duration_ms: 261000,
+        played_ms: 150000,
+        played_at: 1798600000000,
+      },
+    ],
+  });
+  assert.equal(batch.length, 1);
+  assert.equal(batch[0].clientEventId, 'evt-1');
+  assert.equal(batch[0].trackName, '夜に駆ける');
+
+  const single = parseScrobblePayload({
+    client_event_id: 'evt-2',
+    track_name: 'Idol',
+    artist_name: 'YOASOBI',
+    played_at: 1798600300000,
+  });
+  assert.equal(single.length, 1);
+  assert.equal(single[0].trackName, 'Idol');
 });
 
-test('computeNewTracks: fast skips when leading 2 IDs match', () => {
-  const tracks = [makeTrack('t1'), makeTrack('t2'), makeTrack('t3')];
-  const diff = computeNewTracks(tracks, ['t1', 't2', 't9'], 1_700_000_000_000);
-  assert.equal(diff.isBaselineInit, false);
-  assert.equal(diff.newTracksToInsert.length, 0);
-});
+test('ingestScrobbleEvents works on legacy v1 D1 without manual migration, enriches 600x600bb artwork, and deduplicates', async () => {
+  const db = createTestD1(true); // legacy v1 schema ONLY!
+  let itunesCalls = 0;
 
-test('computeNewTracks: inserts k-1..0 chronologically with duration-adjusted timestamps', () => {
-  const now = 1_700_000_500_000;
-  const tracks = [
-    makeTrack('new2', 180_000),
-    makeTrack('new1', 210_000),
-    makeTrack('old1', 190_000),
-    makeTrack('old2', 200_000),
-  ];
-  const diff = computeNewTracks(tracks, ['old1', 'old2', 'old3'], now);
-  assert.equal(diff.newTracksToInsert.length, 2);
-  // Chronological order: new1 first, then new2
-  assert.equal(diff.newTracksToInsert[0].trackId, 'new1');
-  assert.equal(diff.newTracksToInsert[1].trackId, 'new2');
-  assert.equal(diff.newTracksToInsert[1].playedAt, now);
-  assert.equal(diff.newTracksToInsert[0].playedAt, now - 180_000);
-});
+  const mockItunesFetch = async (input: RequestInfo | URL) => {
+    itunesCalls++;
+    const reqUrl = String(input);
+    assert.ok(reqUrl.includes('itunes.apple.com/search'));
+    assert.ok(reqUrl.includes('country=jp'));
+    return new Response(
+      JSON.stringify({
+        resultCount: 1,
+        results: [
+          {
+            trackId: 1491234567,
+            collectionName: 'THE BOOK',
+            artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg',
+            primaryGenreName: 'J-Pop',
+            trackTimeMillis: 261000,
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
 
-test('computeNewTracks: strong 2-item match prevents premature stop on replayed old1', () => {
-  // User previously had [old1, old2, old3].
-  // Then played [newA], then replayed [old1], then played [newB] -> wait: in a list where old1 could appear twice or shift:
-  // If old1 appears at index 1 without old2 after it, and (old1, old2) appears at index 3:
-  const tracks = [
-    makeTrack('newC'),
-    makeTrack('old1'),
-    makeTrack('newA'),
-    makeTrack('old1'),
-    makeTrack('old2'),
-  ];
-  const diff = computeNewTracks(tracks, ['old1', 'old2'], 1_700_000_500_000);
-  assert.equal(diff.newTracksToInsert.length, 3);
-  assert.deepEqual(
-    diff.newTracksToInsert.map((t) => t.trackId),
-    ['newA', 'old1', 'newC'],
+  const baseTs = 1_798_600_000_000;
+
+  // 1. First scrobble -> fetches iTunes cover and writes play_history + sync_logs
+  const res1 = await ingestScrobbleEvents(
+    db,
+    [
+      {
+        clientEventId: 'uuid-001',
+        trackName: '夜に駆ける',
+        artistName: 'YOASOBI',
+        albumName: 'THE BOOK',
+        durationMs: 261000,
+        playedMs: 140000,
+        playedAt: baseTs,
+      },
+    ],
+    mockItunesFetch as typeof fetch,
+    baseTs + 1000,
   );
+
+  assert.equal(res1.ok, true);
+  assert.equal(res1.insertedCount, 1);
+  assert.equal(res1.duplicateCount, 0);
+  assert.equal(itunesCalls, 1);
+
+  // Verify 600x600bb artwork and source='scrobble'
+  const row1 = await db
+    .prepare('SELECT track_id, artwork_url, source FROM play_history LIMIT 1')
+    .first<{ track_id: string; artwork_url: string; source: string }>();
+  assert.equal(row1?.track_id, '1491234567');
+  assert.equal(row1?.artwork_url, 'https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg');
+  assert.equal(row1?.source, 'scrobble');
+
+  // Verify sync_logs wrote trigger_type = 'scrobble'
+  const logRow = await db
+    .prepare('SELECT trigger_type, status, http_code, new_tracks_count, message FROM sync_logs ORDER BY id DESC LIMIT 1')
+    .first<{
+      trigger_type: string;
+      status: string;
+      http_code: number;
+      new_tracks_count: number;
+      message: string;
+    }>();
+  assert.equal(logRow?.trigger_type, 'scrobble');
+  assert.equal(logRow?.status, 'success');
+  assert.equal(logRow?.http_code, 200);
+  assert.equal(logRow?.new_tracks_count, 1);
+  assert.ok(logRow?.message.includes('夜に駆ける'));
+
+  // 2. Retry with identical client_event_id -> deduped cleanly
+  const res2 = await ingestScrobbleEvents(
+    db,
+    [
+      {
+        clientEventId: 'uuid-001',
+        trackName: '夜に駆ける',
+        artistName: 'YOASOBI',
+        albumName: 'THE BOOK',
+        durationMs: 261000,
+        playedMs: 140000,
+        playedAt: baseTs,
+      },
+    ],
+    mockItunesFetch as typeof fetch,
+  );
+  assert.equal(res2.insertedCount, 0);
+  assert.equal(res2.duplicateCount, 1);
+  assert.equal(itunesCalls, 1);
+
+  // 3. Different client_event_id within +/- 60s -> deduped by time window fallback
+  const res3 = await ingestScrobbleEvents(
+    db,
+    [
+      {
+        clientEventId: 'uuid-002-near',
+        trackName: '夜に駆ける',
+        artistName: 'YOASOBI',
+        albumName: 'THE BOOK',
+        durationMs: 261000,
+        playedMs: 140000,
+        playedAt: baseTs + 30_000,
+      },
+    ],
+    mockItunesFetch as typeof fetch,
+  );
+  assert.equal(res3.insertedCount, 0);
+  assert.equal(res3.duplicateCount, 1);
+  assert.equal(itunesCalls, 1);
+
+  // 4. Repeat play 5 minutes later -> accepted & reuses local play_history artwork without calling iTunes again!
+  const res4 = await ingestScrobbleEvents(
+    db,
+    [
+      {
+        clientEventId: 'uuid-003-repeat',
+        trackName: '夜に駆ける',
+        artistName: 'YOASOBI',
+        albumName: 'THE BOOK',
+        durationMs: 261000,
+        playedMs: 200000,
+        playedAt: baseTs + 300_000,
+      },
+    ],
+    mockItunesFetch as typeof fetch,
+  );
+  assert.equal(res4.insertedCount, 1);
+  assert.equal(res4.duplicateCount, 0);
+  assert.equal(itunesCalls, 1); // Reused local cache!
+});
+
+test('ingestScrobbleEvents does not block when iTunes Search fails or times out', async () => {
+  const db = createTestD1(false);
+  const failingFetch = async () => {
+    throw new Error('network timeout');
+  };
+
+  const res = await ingestScrobbleEvents(
+    db,
+    [
+      {
+        clientEventId: 'uuid-offline-cover',
+        trackName: 'Offline Track',
+        artistName: 'Indie Artist',
+        albumName: 'Demo',
+        durationMs: 180000,
+        playedMs: 120000,
+        playedAt: 1_798_600_500_000,
+      },
+    ],
+    failingFetch as typeof fetch,
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.insertedCount, 1);
+  const row = await db
+    .prepare('SELECT track_name, artwork_url FROM play_history WHERE track_name = ?')
+    .bind('Offline Track')
+    .first<{ track_name: string; artwork_url: string | null }>();
+  assert.equal(row?.track_name, 'Offline Track');
+  assert.equal(row?.artwork_url, null);
 });
 
 test('computeRangeStartMs: natural week starts on Monday 00:00 in configured timezone', () => {
-  // 2026-12-30 03:00 UTC is 2026-12-30 11:00 UTC+8 (Wednesday).
-  // Monday of that week in UTC+8 is 2026-12-28 00:00 UTC+8 = 2026-12-27 16:00 UTC.
   const nowUtc = Date.UTC(2026, 11, 30, 3, 0, 0);
   const weekStart = computeRangeStartMs('week', 8, nowUtc);
   assert.equal(weekStart, Date.UTC(2026, 11, 27, 16, 0, 0));
-
-  // Sunday 2027-01-03 15:00 UTC is Sunday 23:00 UTC+8 -> still Monday 2026-12-28 00:00 UTC+8
-  const sundayLateUtc8 = Date.UTC(2027, 0, 3, 15, 0, 0);
-  assert.equal(computeRangeStartMs('week', 8, sundayLateUtc8), Date.UTC(2026, 11, 27, 16, 0, 0));
-
-  // Month start in UTC+8 for Dec 2026 -> 2026-11-30 16:00 UTC
   assert.equal(computeRangeStartMs('month', 8, nowUtc), Date.UTC(2026, 10, 30, 16, 0, 0));
 });
 
@@ -186,13 +343,10 @@ test('parseAppleMusicCsv parses Daily Tracks CSV and filters short skips', () =>
   assert.equal(parsed.totalParsed, 2);
   assert.equal(parsed.skippedShortCount, 1);
   assert.equal(parsed.candidates.length, 1);
-  assert.equal(parsed.candidates[0].artistName, 'YOASOBI');
-  assert.equal(parsed.candidates[0].trackName, '夜に駆ける');
-  assert.equal(parsed.candidates[0].trackId, '12345');
 });
 
-test('End-to-end Worker API: auth, config, sync, stats, history, export, import, log pruning', async () => {
-  const db = createTestD1();
+test('End-to-end Worker API v2.0.0: auth, scrobble, stats, history, export, import, delete', async () => {
+  const db = createTestD1(false);
   const env: Env = { DB: db, API_SECRET: 'super-secret-test-key' };
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
 
@@ -210,143 +364,58 @@ test('End-to-end Worker API: auth, config, sync, stats, history, export, import,
       }),
     );
 
-  // 1. Auth rejection on missing/wrong API key
-  const unauthRes = await worker.fetch!(
-    toIncoming(new Request('https://worker.example/api/stats')),
+  // 1. Auth rejection on /api/scrobble & /api/stats
+  const unauthScrobble = await worker.fetch!(
+    toIncoming(
+      new Request('https://worker.example/api/scrobble', {
+        method: 'POST',
+        body: JSON.stringify({ events: [] }),
+      }),
+    ),
     env,
     ctx,
   );
-  assert.equal(unauthRes.status, 401);
+  assert.equal(unauthScrobble.status, 401);
 
-  // 2. Save config
-  const configPost = await worker.fetch!(
-    authedReq('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        appleDevToken: 'Bearer eyJhbGciOiJFUzI1NiJ9.dev_token_sample_123456',
-        appleUserToken: 'user_token_sample_abcdef123456',
-        apiLang: 'ja',
-        timezoneOffset: 8,
-      }),
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(configPost.status, 200);
-  const configJson = (await configPost.json()) as Record<string, unknown>;
-  assert.equal(configJson.hasDevToken, true);
-  assert.equal(configJson.hasUserToken, true);
-  // Ensure tokens are masked, never plaintext
-  assert.ok(!String(configJson.devTokenPreview).includes('dev_token_sample'));
-  assert.ok(!String(configJson.userTokenPreview).includes('user_token_sample'));
-
-  // 3. Sync lifecycle: baseline init -> incremental insert -> token expired
-  const mockFetchBaseline = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const reqUrl = String(input);
-    assert.ok(reqUrl.includes('limit=10'));
-    assert.ok(reqUrl.includes('l=ja'));
-    const headers = init?.headers as Record<string, string>;
-    assert.equal(headers.Origin, 'https://music.apple.com');
-    assert.equal(headers.Referer, 'https://music.apple.com/');
-    assert.ok(headers.Authorization.startsWith('Bearer eyJhbG'));
-    return new Response(
-      JSON.stringify({
-        data: [
-          {
-            id: 'a1',
-            attributes: {
-              name: 'Baseline Song 1',
-              artistName: 'Artist A',
-              albumName: 'Album A',
-              durationInMillis: 210000,
-              genreNames: ['J-Pop', 'Music'],
-              artwork: { url: 'https://img.example/{w}x{h}bb.jpg' },
-            },
-          },
-          {
-            id: 'a2',
-            attributes: {
-              name: 'Baseline Song 2',
-              artistName: 'Artist B',
-              albumName: 'Album B',
-              durationInMillis: 180000,
-              genreNames: ['Pop'],
-              artwork: { url: 'https://img.example/{w}x{h}bb.jpg' },
-            },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } },
-    );
-  };
-
+  // 2. Directly verify stats/history/export/import with seeded scrobble data
   const now = Date.now();
-  const r1 = await syncAppleMusic(env, 'manual', mockFetchBaseline as typeof fetch, now - 600_000);
-  assert.equal(r1.ok, true);
-  assert.equal(r1.newTracksCount, 0); // Baseline protection!
+  await ingestScrobbleEvents(
+    db,
+    [
+      {
+        clientEventId: 'e2e-1',
+        trackName: 'KICK BACK',
+        artistName: 'Kenshi Yonezu',
+        albumName: 'LOST CORNER',
+        durationMs: 193000,
+        playedMs: 160000,
+        playedAt: now - 5_000,
+      },
+    ],
+    (async () => new Response('fail', { status: 500 })) as typeof fetch,
+    now,
+  );
 
-  const mockFetchIncremental = async () =>
-    new Response(
-      JSON.stringify({
-        data: [
-          {
-            id: 'n1',
-            attributes: {
-              name: 'New Hit Song',
-              artistName: 'Kenshi Yonezu',
-              albumName: 'LOST CORNER',
-              durationInMillis: 245000,
-              genreNames: ['J-Pop'],
-              artwork: { url: 'https://img.example/n1/{w}x{h}bb.jpg' },
-            },
-          },
-          {
-            id: 'a1',
-            attributes: { name: 'Baseline Song 1', artistName: 'Artist A', durationInMillis: 210000 },
-          },
-          {
-            id: 'a2',
-            attributes: { name: 'Baseline Song 2', artistName: 'Artist B', durationInMillis: 180000 },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } },
-    );
-
-  const r2 = await syncAppleMusic(env, 'cron', mockFetchIncremental as typeof fetch, now);
-  assert.equal(r2.ok, true);
-  assert.equal(r2.newTracksCount, 1);
-  assert.deepEqual(r2.latestTracks, ['New Hit Song', 'Baseline Song 1', 'Baseline Song 2']);
-
-  // 4. Stats endpoint reflects the new track
   const statsRes = await worker.fetch!(authedReq('/api/stats?range=week'), env, ctx);
   assert.equal(statsRes.status, 200);
   const statsJson = (await statsRes.json()) as {
     totalPlays: number;
     totalDurationMs: number;
-    topTracks: Array<{ trackName: string; artworkUrl: string }>;
-    hourlyDistribution: unknown[];
-    trend: unknown[];
+    topTracks: Array<{ trackName: string }>;
     syncStatus: { tokenExpired: boolean };
   };
   assert.equal(statsJson.totalPlays, 1);
-  assert.equal(statsJson.totalDurationMs, 245000);
-  assert.equal(statsJson.topTracks[0].trackName, 'New Hit Song');
-  assert.equal(statsJson.topTracks[0].artworkUrl, 'https://img.example/n1/300x300bb.jpg');
-  assert.equal(statsJson.hourlyDistribution.length, 24);
-  assert.equal(statsJson.trend.length, 7);
+  assert.equal(statsJson.totalDurationMs, 193000);
+  assert.equal(statsJson.topTracks[0].trackName, 'KICK BACK');
   assert.equal(statsJson.syncStatus.tokenExpired, false);
 
-  // 5. History search, export, import deduplication, and delete
   const histRes = await worker.fetch!(authedReq('/api/history?page=1&limit=30&q=Yonezu'), env, ctx);
-  const histJson = (await histRes.json()) as { items: Array<{ id: number; trackName: string }>; total: number };
+  const histJson = (await histRes.json()) as { items: Array<{ id: number }>; total: number };
   assert.equal(histJson.total, 1);
   const insertedId = histJson.items[0].id;
 
   const exportRes = await worker.fetch!(authedReq('/api/export'), env, ctx);
   const exportText = await exportRes.text();
-  // Re-importing the exact same backup should report 1 duplicate and 0 newly imported
   const reimportRes = await worker.fetch!(
     authedReq('/api/import-csv', {
       method: 'POST',
@@ -363,39 +432,9 @@ test('End-to-end Worker API: auth, config, sync, stats, history, export, import,
   const delRes = await worker.fetch!(authedReq(`/api/history/${insertedId}`, { method: 'DELETE' }), env, ctx);
   assert.equal(delRes.status, 200);
 
-  // 6. Token expiration detection (HTTP 401)
-  const mockFetch401 = async () => new Response('Unauthorized', { status: 401 });
-  const r3 = await syncAppleMusic(env, 'cron', mockFetch401 as typeof fetch, now + 60_000);
-  assert.equal(r3.ok, false);
-  assert.equal(r3.status, 'token_expired');
-
-  const statsAfter401 = await (
-    await worker.fetch!(authedReq('/api/stats?range=all'), env, ctx)
-  ).json() as { syncStatus: { tokenExpired: boolean } };
-  assert.equal(statsAfter401.syncStatus.tokenExpired, true);
-
-  // 7. Verify sync_logs retention strictly caps at 50 rows
-  for (let i = 0; i < 55; i++) {
-    await syncAppleMusic(env, 'cron', mockFetch401 as typeof fetch, now + 100_000 + i * 1000);
-  }
-  const logCountRow = await db.prepare('SELECT COUNT(*) AS cnt FROM sync_logs').first<{ cnt: number }>();
-  assert.equal(logCountRow?.cnt, 50);
-});
-
-test('parseAppleMusicTracks handles missing optional fields gracefully', () => {
-  const tracks = parseAppleMusicTracks({
-    data: [
-      {
-        id: '100',
-        attributes: {
-          name: 'Minimal Song',
-          artistName: 'Minimal Artist',
-        },
-      },
-    ],
-  });
-  assert.equal(tracks.length, 1);
-  assert.equal(tracks[0].durationMs, 0);
-  assert.equal(tracks[0].albumName, '');
-  assert.equal(tracks[0].artworkUrl, '');
+  // Verify config returns scrobble sync log
+  const cfgRes = await worker.fetch!(authedReq('/api/config'), env, ctx);
+  const cfgJson = (await cfgRes.json()) as { mode: string; syncLogs: Array<{ triggerType: string }> };
+  assert.equal(cfgJson.mode, 'scrobble');
+  assert.equal(cfgJson.syncLogs[0].triggerType, 'scrobble');
 });

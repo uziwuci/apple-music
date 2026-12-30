@@ -1,13 +1,14 @@
 # ==========================================================
-# Apple Music Stats - R8 / ProGuard Rules
+# Apple Music Stats v2.0.0 - R8 / ProGuard Rules
 # ==========================================================
 
-# 1. Preserve WebView @JavascriptInterface classes and methods
+# 1. Preserve Scrobble Listener Service & WorkManager Workers
 -keepattributes *Annotation*
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
+-keep class com.applemusicstats.app.scrobble.AppleMusicListenerService { *; }
+-keep class com.applemusicstats.app.scrobble.ScrobbleUploadWorker { *; }
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
--keep class com.applemusicstats.app.ui.webview.** { *; }
 
 # 2. Kotlinx Serialization rules
 -keepattributes *Annotation*, InnerClasses

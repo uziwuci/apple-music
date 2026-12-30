@@ -71,6 +71,9 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
+      - name: Run Android unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
       - name: Build Release & Debug APKs
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -113,14 +116,16 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk "$DEBUG_APK"
 
           cat <<EOF > release-notes.md
-          ## ${TAG_NAME} 发布说明
+          ## ${TAG_NAME} 发布说明（本地媒体会话监听 + 云端推送架构）
 
-          ### 核心特性
-          - **云端后端（\`worker/\`）**：单个 Cloudflare Worker + D1 数据库，每 10 分钟 Cron 自动抓取 Apple Music 最近播放；内置首次基线快照保护、双锚点去重、时区自然周统计、苹果隐私 CSV/JSON 导入导出及 \`X-API-Key\` 鉴权 API。
-          - **Android 客户端（\`android/\`）**：Kotlin + Jetpack Compose + Material 3，严格仅申请 \`INTERNET\` 权限、零后台驻留；手绘 Canvas 趋势图与 24 小时活跃分布图；内置 WebView（支持 Apple ID OAuth 多窗口弹窗 + \`shouldInterceptRequest\` / JS Hook 双保险）一键提取并上传 Token。
+          ### 核心升级
+          - **彻底告别 Apple Music Token**：停用云端 Cron 抓取与 WebView Token 提取，无需再担心 Token 过期或 Apple ID 弹窗登录问题。
+          - **Android 本地精准监听（\`AppleMusicListenerService\`）**：基于 \`MediaSessionManager\` + \`MediaController.Callback\` 仅监听 \`com.apple.android.music\`，仅在 \`STATE_PLAYING\` 时累计真实播放时长，支持 50% / 240s（未知总时长 30s）触发规则、单曲循环自动重置（后半段回到 10 秒内重计）与切歌即时结算。
+          - **离线持久化队列 + WorkManager 自动补传**：断网或上传失败自动保留在本地磁盘队列，联网后自动补传，设置页提供实时监听预览与「立即补传队列」按钮。
+          - **Cloudflare Worker 新增 \`POST /api/scrobble\`**：支持单条/批量上报、零迁移兼容旧 D1 数据库、\`client_event_id\` + ±60 秒双层幂等防重，以及本地复用 + 2 秒超时 iTunes Search API \`600x600bb\` 高清封面自动补全。
 
           ### 下载安装
-          - **\`${RELEASE_APK}\`**（推荐，约 1.8 MB）：已开启 R8 代码混淆与资源压缩，已通过 \`apksigner\` APK Signature Scheme v2 签名校验，可直接安装至 Android 8.0+ 设备。
+          - **\`${RELEASE_APK}\`**（推荐）：已开启 R8 代码混淆与资源压缩，已通过 \`apksigner\` APK Signature Scheme v2 签名校验，可直接下载安装至 Android 8.0+ 设备。
           - **\`${DEBUG_APK}\`**：调试版本（包名后缀 \`.debug\`，可与正式版共存）。
           EOF
 
@@ -128,6 +133,6 @@ jobs:
             gh release upload "$TAG_NAME" "$RELEASE_APK" "$DEBUG_APK" --clobber
           else
             gh release create "$TAG_NAME" "$RELEASE_APK" "$DEBUG_APK" \
-              --title "${TAG_NAME} - 乐迹统计（Apple Music 个人听歌统计）" \
+              --title "${TAG_NAME} - 乐迹统计（本地媒体会话监听架构）" \
               --notes-file release-notes.md
           fi

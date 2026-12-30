@@ -122,10 +122,8 @@ data class DeleteHistoryResponse(
 
 @Serializable
 data class ConfigResponse(
-    val hasDevToken: Boolean = false,
-    val devTokenPreview: String? = null,
-    val hasUserToken: Boolean = false,
-    val userTokenPreview: String? = null,
+    val mode: String = "scrobble",
+    val version: String = "2.0.0",
     val apiLang: String = "ja",
     val timezoneOffset: Double = 8.0,
     val syncLogs: List<SyncLogItem> = emptyList(),
@@ -133,8 +131,6 @@ data class ConfigResponse(
 
 @Serializable
 data class UpdateConfigRequest(
-    val appleDevToken: String? = null,
-    val appleUserToken: String? = null,
     val apiLang: String? = null,
     val timezoneOffset: Double? = null,
 )
@@ -142,10 +138,7 @@ data class UpdateConfigRequest(
 @Serializable
 data class UpdateConfigResponse(
     val ok: Boolean = false,
-    val hasDevToken: Boolean = false,
-    val devTokenPreview: String? = null,
-    val hasUserToken: Boolean = false,
-    val userTokenPreview: String? = null,
+    val mode: String = "scrobble",
     val apiLang: String = "ja",
     val timezoneOffset: Double = 8.0,
 )
@@ -162,14 +155,37 @@ data class SyncLogItem(
 )
 
 @Serializable
-data class SyncResponse(
+data class ScrobbleEvent(
+    @kotlinx.serialization.SerialName("client_event_id")
+    val clientEventId: String,
+    @kotlinx.serialization.SerialName("track_name")
+    val trackName: String,
+    @kotlinx.serialization.SerialName("artist_name")
+    val artistName: String,
+    @kotlinx.serialization.SerialName("album_name")
+    val albumName: String = "",
+    @kotlinx.serialization.SerialName("duration_ms")
+    val durationMs: Long = 0L,
+    @kotlinx.serialization.SerialName("played_ms")
+    val playedMs: Long = 0L,
+    @kotlinx.serialization.SerialName("played_at")
+    val playedAt: Long,
+)
+
+@Serializable
+data class ScrobbleBatchRequest(
+    val events: List<ScrobbleEvent>,
+)
+
+@Serializable
+data class ScrobbleResponse(
     val ok: Boolean = false,
-    val status: String = "",
-    val httpCode: Int = 0,
-    val newTracksCount: Int = 0,
+    val receivedCount: Int = 0,
+    val insertedCount: Int = 0,
+    val duplicateCount: Int = 0,
+    val skippedCount: Int = 0,
     val latestTracks: List<String> = emptyList(),
     val message: String = "",
-    val syncedAt: Long = 0L,
 )
 
 @Serializable

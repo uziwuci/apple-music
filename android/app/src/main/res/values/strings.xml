@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">乐迹统计</string>
+    <string name="listener_service_name">乐迹统计 - Apple Music 听歌监听</string>
 </resources>

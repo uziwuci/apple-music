@@ -1,9 +1,11 @@
 package com.applemusicstats.app.ui.settings
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
-import android.webkit.CookieManager
-import android.webkit.WebStorage
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -22,20 +24,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -46,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,23 +56,30 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.applemusicstats.app.data.api.ApiClient
 import com.applemusicstats.app.data.model.ConfigResponse
 import com.applemusicstats.app.data.model.SyncLogItem
-import com.applemusicstats.app.data.model.SyncResponse
 import com.applemusicstats.app.data.model.UpdateConfigRequest
 import com.applemusicstats.app.data.prefs.ConnectionSettings
 import com.applemusicstats.app.data.prefs.SettingsRepository
+import com.applemusicstats.app.scrobble.ListeningStatusHolder
+import com.applemusicstats.app.scrobble.LiveListeningState
+import com.applemusicstats.app.scrobble.ScrobbleRepository
 import com.applemusicstats.app.ui.components.SectionCard
 import com.applemusicstats.app.ui.theme.AppIcons
 import com.applemusicstats.app.ui.theme.SuccessGreen
@@ -90,14 +100,9 @@ data class SettingsUiState(
     val connectionMessage: String? = null,
     val connectionOk: Boolean? = null,
     val remoteConfig: ConfigResponse? = null,
-    val manualDevToken: String = "",
-    val manualUserToken: String = "",
-    val isSavingManualTokens: Boolean = false,
-    val selectedLang: String = "ja",
     val selectedTimezoneOffset: Int = 8,
     val isSavingPrefs: Boolean = false,
-    val isSyncingNow: Boolean = false,
-    val lastSyncResult: SyncResponse? = null,
+    val isFlushingQueue: Boolean = false,
     val isExporting: Boolean = false,
     val isImporting: Boolean = false,
     val snackbarMessage: String? = null,
@@ -106,10 +111,15 @@ data class SettingsUiState(
 class SettingsViewModel(
     private val settingsRepository: SettingsRepository,
     private val apiClient: ApiClient,
+    private val scrobbleRepository: ScrobbleRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+    val liveListeningState: StateFlow<LiveListeningState> = ListeningStatusHolder.liveState
+    val pendingQueueCount: StateFlow<Int> = scrobbleRepository.pendingCountFlow
+    val lastQueueError: StateFlow<String?> = scrobbleRepository.lastUploadErrorFlow
 
     init {
         viewModelScope.launch {
@@ -132,18 +142,6 @@ class SettingsViewModel(
 
     fun onApiSecretChange(value: String) {
         _uiState.update { it.copy(apiSecret = value) }
-    }
-
-    fun onManualDevTokenChange(value: String) {
-        _uiState.update { it.copy(manualDevToken = value) }
-    }
-
-    fun onManualUserTokenChange(value: String) {
-        _uiState.update { it.copy(manualUserToken = value) }
-    }
-
-    fun onLangSelected(lang: String) {
-        _uiState.update { it.copy(selectedLang = lang) }
     }
 
     fun onTimezoneChanged(offset: Int) {
@@ -186,7 +184,6 @@ class SettingsViewModel(
                         connectionOk = true,
                         connectionMessage = "连接成功！已读取云端配置与最近 ${config.syncLogs.size} 条同步日志",
                         remoteConfig = config,
-                        selectedLang = config.apiLang,
                         selectedTimezoneOffset = config.timezoneOffset.toInt(),
                     )
                 }
@@ -210,7 +207,6 @@ class SettingsViewModel(
                 _uiState.update {
                     it.copy(
                         remoteConfig = config,
-                        selectedLang = config.apiLang,
                         selectedTimezoneOffset = config.timezoneOffset.toInt(),
                         connectionOk = true,
                     )
@@ -221,63 +217,36 @@ class SettingsViewModel(
         }
     }
 
-    fun saveManualTokens(onUpdated: () -> Unit) {
-        val devToken = _uiState.value.manualDevToken.trim()
-        val userToken = _uiState.value.manualUserToken.trim()
-        if (devToken.isBlank() && userToken.isBlank()) {
-            _uiState.update { it.copy(snackbarMessage = "请至少输入一个 Token") }
-            return
-        }
-
+    fun flushPendingQueue(onUploaded: () -> Unit) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isSavingManualTokens = true) }
-            try {
-                apiClient.updateConfig(
-                    UpdateConfigRequest(
-                        appleDevToken = devToken.ifBlank { null },
-                        appleUserToken = userToken.ifBlank { null },
-                    ),
+            _uiState.update { it.copy(isFlushingQueue = true) }
+            val result = scrobbleRepository.flushQueue()
+            val refreshed = runCatching { apiClient.getConfig() }.getOrNull()
+            _uiState.update {
+                it.copy(
+                    isFlushingQueue = false,
+                    remoteConfig = refreshed ?: it.remoteConfig,
+                    snackbarMessage = result.message,
                 )
-                val refreshed = apiClient.getConfig()
-                _uiState.update {
-                    it.copy(
-                        isSavingManualTokens = false,
-                        manualDevToken = "",
-                        manualUserToken = "",
-                        remoteConfig = refreshed,
-                        snackbarMessage = "手动 Token 已上传到云端",
-                    )
-                }
-                onUpdated()
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isSavingManualTokens = false,
-                        snackbarMessage = e.localizedMessage ?: "上传 Token 失败",
-                    )
-                }
+            }
+            if (result.ok && result.uploadedCount > 0) {
+                onUploaded()
             }
         }
     }
 
     fun savePreferences(onUpdated: () -> Unit) {
-        val lang = _uiState.value.selectedLang
         val tz = _uiState.value.selectedTimezoneOffset.toDouble()
         viewModelScope.launch {
             _uiState.update { it.copy(isSavingPrefs = true) }
             try {
-                apiClient.updateConfig(
-                    UpdateConfigRequest(
-                        apiLang = lang,
-                        timezoneOffset = tz,
-                    ),
-                )
+                apiClient.updateConfig(UpdateConfigRequest(timezoneOffset = tz))
                 val refreshed = apiClient.getConfig()
                 _uiState.update {
                     it.copy(
                         isSavingPrefs = false,
                         remoteConfig = refreshed,
-                        snackbarMessage = "语言与时区偏好已更新",
+                        snackbarMessage = "统计时区已更新为 ${Formatters.formatTimezoneLabel(tz)}",
                     )
                 }
                 onUpdated()
@@ -285,49 +254,10 @@ class SettingsViewModel(
                 _uiState.update {
                     it.copy(
                         isSavingPrefs = false,
-                        snackbarMessage = e.localizedMessage ?: "保存偏好失败",
+                        snackbarMessage = e.localizedMessage ?: "保存时区失败",
                     )
                 }
             }
-        }
-    }
-
-    fun triggerSyncNow(onSynced: () -> Unit) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isSyncingNow = true, lastSyncResult = null) }
-            try {
-                val syncRes = apiClient.triggerSync()
-                val refreshedConfig = runCatching { apiClient.getConfig() }.getOrNull()
-                _uiState.update {
-                    it.copy(
-                        isSyncingNow = false,
-                        lastSyncResult = syncRes,
-                        remoteConfig = refreshedConfig ?: it.remoteConfig,
-                        snackbarMessage = syncRes.message,
-                    )
-                }
-                if (syncRes.ok) {
-                    onSynced()
-                }
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isSyncingNow = false,
-                        snackbarMessage = e.localizedMessage ?: "同步请求失败",
-                    )
-                }
-            }
-        }
-    }
-
-    fun clearWebViewCookies() {
-        runCatching {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
-        }
-        _uiState.update {
-            it.copy(snackbarMessage = "已清除内置浏览器登录 Cookie 与缓存，下次打开需重新登录 Apple ID")
         }
     }
 
@@ -392,11 +322,52 @@ class SettingsViewModel(
         fun factory(
             settingsRepository: SettingsRepository,
             apiClient: ApiClient,
+            scrobbleRepository: ScrobbleRepository,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return SettingsViewModel(settingsRepository, apiClient) as T
+                return SettingsViewModel(settingsRepository, apiClient, scrobbleRepository) as T
             }
+        }
+    }
+}
+
+private fun isNotificationListenerEnabled(context: Context): Boolean {
+    return NotificationManagerCompat
+        .getEnabledListenerPackages(context)
+        .contains(context.packageName)
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(PowerManager::class.java) ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun openNotificationListenerSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
+}
+
+@SuppressLint("BatteryLife")
+private fun openBatteryOptimizationSettings(context: Context) {
+    val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:${context.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val openedDirect = runCatching { context.startActivity(directIntent) }.isSuccess
+    if (!openedDirect) {
+        val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val openedList = runCatching { context.startActivity(listIntent) }.isSuccess
+        if (!openedList) {
+            val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(detailsIntent) }
         }
     }
 }
@@ -405,16 +376,33 @@ class SettingsViewModel(
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     refreshSignal: Int,
-    onOpenTokenWebView: () -> Unit,
     onDataMutated: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val liveState by viewModel.liveListeningState.collectAsStateWithLifecycle()
+    val pendingCount by viewModel.pendingQueueCount.collectAsStateWithLifecycle()
+    val lastQueueError by viewModel.lastQueueError.collectAsStateWithLifecycle()
+
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     var secretVisible by remember { mutableStateOf(false) }
-    var manualPasteExpanded by remember { mutableStateOf(false) }
     var logsExpanded by remember { mutableStateOf(true) }
+    var notificationEnabled by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
+    var batteryIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+
+    // Re-check system permissions immediately whenever returning from system Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationEnabled = isNotificationListenerEnabled(context)
+                batteryIgnored = isIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(refreshSignal) {
         if (state.workerUrl.isNotBlank() && state.apiSecret.isNotBlank()) {
@@ -464,14 +452,29 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.headlineLarge,
                     )
                     Text(
-                        text = "云端配置、Apple Music Token 与数据管理",
+                        text = "本地媒体会话监听、云端推送与数据管理（v2.0.0）",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
 
-            // 1. 云端连接配置
+            // 1. 本地监听状态卡片（v2.0.0 核心，取代旧版 Token 管理）
+            item {
+                LocalListeningStatusCard(
+                    notificationEnabled = notificationEnabled,
+                    batteryIgnored = batteryIgnored,
+                    liveState = liveState,
+                    pendingCount = pendingCount,
+                    lastQueueError = lastQueueError,
+                    isFlushing = state.isFlushingQueue,
+                    onOpenNotificationSettings = { openNotificationListenerSettings(context) },
+                    onOpenBatterySettings = { openBatteryOptimizationSettings(context) },
+                    onFlushQueue = { viewModel.flushPendingQueue(onUploaded = onDataMutated) },
+                )
+            }
+
+            // 2. 云端连接配置
             item {
                 SectionCard {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -560,322 +563,62 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Apple Music Token 管理（核心功能）
+            // 3. 统计时区偏好
             item {
                 SectionCard {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Apple Music Token 管理",
-                                style = MaterialTheme.typography.titleLarge,
-                            )
-                            val cfg = state.remoteConfig
-                            val configured = cfg?.hasDevToken == true && cfg.hasUserToken
-                            Surface(
-                                color = if (configured) {
-                                    SuccessGreen.copy(alpha = 0.15f)
-                                } else {
-                                    WarningAmber.copy(alpha = 0.16f)
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(
-                                    text = if (configured) "已配置" else "待提取",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (configured) SuccessGreen else WarningAmber,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        Text(
+                            text = "统计时区偏好",
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        Text(
+                            text = "用于自然周（周一 00:00 起算）及 24 小时活跃分布统计",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(8, 9, 0, -8).forEach { preset ->
+                                FilterChip(
+                                    selected = state.selectedTimezoneOffset == preset,
+                                    onClick = { viewModel.onTimezoneChanged(preset) },
+                                    label = { Text(Formatters.formatTimezoneLabel(preset.toDouble())) },
                                 )
                             }
                         }
-
-                        state.remoteConfig?.let { cfg ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                        shape = RoundedCornerShape(12.dp),
-                                    )
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = "Dev Token：${cfg.devTokenPreview ?: "未配置"}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                                Text(
-                                    text = "User Token：${cfg.userTokenPreview ?: "未配置"}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                            }
-                        }
-
-                        Button(
-                            onClick = onOpenTokenWebView,
-                            enabled = state.workerUrl.isNotBlank() && state.apiSecret.isNotBlank(),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp),
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.Key,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "一键登录并自动提取 Token",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                        }
-
-                        if (state.workerUrl.isBlank() || state.apiSecret.isBlank()) {
-                            Text(
-                                text = "请先保存上方的 Worker 地址和 API_SECRET 后再提取 Token。",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(
-                                modifier = Modifier
-                                    .clickable { manualPasteExpanded = !manualPasteExpanded }
-                                    .padding(vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
+                                OutlinedButton(
+                                    onClick = { viewModel.onTimezoneChanged(state.selectedTimezoneOffset - 1) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                ) {
+                                    Text("-1h")
+                                }
                                 Text(
-                                    text = "手动粘贴 Token（兜底）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Icon(
-                                    imageVector = if (manualPasteExpanded) {
-                                        Icons.Filled.KeyboardArrowUp
-                                    } else {
-                                        Icons.Filled.KeyboardArrowDown
-                                    },
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-
-                            TextButton(onClick = viewModel::clearWebViewCookies) {
-                                Text(
-                                    text = "清除登录 Cookie",
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-
-                        AnimatedVisibility(visible = manualPasteExpanded) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                OutlinedTextField(
-                                    value = state.manualDevToken,
-                                    onValueChange = viewModel::onManualDevTokenChange,
-                                    label = { Text("Apple Developer Token (JWT)") },
-                                    placeholder = { Text("不含或含 Bearer 前缀均可") },
-                                    maxLines = 3,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                OutlinedTextField(
-                                    value = state.manualUserToken,
-                                    onValueChange = viewModel::onManualUserTokenChange,
-                                    label = { Text("Media-User-Token") },
-                                    placeholder = { Text("从浏览器请求头中复制") },
-                                    maxLines = 3,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    text = Formatters.formatTimezoneLabel(state.selectedTimezoneOffset.toDouble()),
+                                    style = MaterialTheme.typography.titleMedium,
                                 )
                                 OutlinedButton(
-                                    onClick = { viewModel.saveManualTokens(onUpdated = onDataMutated) },
-                                    enabled = !state.isSavingManualTokens,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = { viewModel.onTimezoneChanged(state.selectedTimezoneOffset + 1) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 ) {
-                                    if (state.isSavingManualTokens) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                    }
-                                    Text("上传手动 Token 到云端")
+                                    Text("+1h")
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            // 3. 同步与偏好
-            item {
-                SectionCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(
-                            text = "同步与偏好",
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-
-                        Text(
-                            text = "曲目元数据语言 (api_lang)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            listOf(
-                                "ja" to "日本語 (ja)",
-                                "zh-Hans-CN" to "简体中文",
-                                "en-US" to "English",
-                            ).forEach { (code, label) ->
-                                val selected = state.selectedLang == code
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { viewModel.onLangSelected(code) },
-                                    label = { Text(label) },
-                                    leadingIcon = if (selected) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Filled.Check,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                )
-                            }
-                        }
-
-                        Text(
-                            text = "统计时区偏移（自然周按周一 00:00 切分）",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf(8, 9, 0, -8).forEach { preset ->
-                                    FilterChip(
-                                        selected = state.selectedTimezoneOffset == preset,
-                                        onClick = { viewModel.onTimezoneChanged(preset) },
-                                        label = { Text(Formatters.formatTimezoneLabel(preset.toDouble())) },
-                                    )
-                                }
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = { viewModel.onTimezoneChanged(state.selectedTimezoneOffset - 1) },
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            ) {
-                                Text("-1h")
-                            }
-                            Text(
-                                text = "当前：${Formatters.formatTimezoneLabel(state.selectedTimezoneOffset.toDouble())}",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            OutlinedButton(
-                                onClick = { viewModel.onTimezoneChanged(state.selectedTimezoneOffset + 1) },
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            ) {
-                                Text("+1h")
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
                             OutlinedButton(
                                 onClick = { viewModel.savePreferences(onUpdated = onDataMutated) },
                                 enabled = !state.isSavingPrefs,
                                 shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1f),
                             ) {
-                                Text(if (state.isSavingPrefs) "保存中..." else "保存偏好")
-                            }
-                            Button(
-                                onClick = { viewModel.triggerSyncNow(onSynced = onDataMutated) },
-                                enabled = !state.isSyncingNow,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                if (state.isSyncingNow) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = AppIcons.Sync,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("立即同步")
-                            }
-                        }
-
-                        state.lastSyncResult?.let { res ->
-                            Surface(
-                                color = if (res.ok) {
-                                    SuccessGreen.copy(alpha = 0.14f)
-                                } else {
-                                    MaterialTheme.colorScheme.errorContainer
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = res.message,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    if (res.latestTracks.isNotEmpty()) {
-                                        Text(
-                                            text = "最新曲目：${res.latestTracks.joinToString(" / ")}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
+                                Text(if (state.isSavingPrefs) "保存中..." else "保存时区")
                             }
                         }
                     }
@@ -984,7 +727,7 @@ fun SettingsScreen(
                             Column(modifier = Modifier.padding(top = 8.dp)) {
                                 if (logs.isEmpty()) {
                                     Text(
-                                        text = "暂无同步日志",
+                                        text = "暂无云端推送日志，播放 Apple Music 达标后将自动记录",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(vertical = 12.dp),
@@ -1013,13 +756,332 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun LocalListeningStatusCard(
+    notificationEnabled: Boolean,
+    batteryIgnored: Boolean,
+    liveState: LiveListeningState,
+    pendingCount: Int,
+    lastQueueError: String?,
+    isFlushing: Boolean,
+    onOpenNotificationSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onFlushQueue: () -> Unit,
+) {
+    SectionCard {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "本地监听状态",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                val ready = notificationEnabled && liveState.isServiceConnected
+                Surface(
+                    color = if (ready) SuccessGreen.copy(alpha = 0.16f) else WarningAmber.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        text = when {
+                            ready -> "监听运行中"
+                            notificationEnabled -> "等待系统绑定"
+                            else -> "未授权"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (ready) SuccessGreen else WarningAmber,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            // 权限行 1：通知使用权
+            PermissionStatusRow(
+                title = "通知使用权（监听 Apple Music 媒体会话）",
+                subtitle = if (notificationEnabled) {
+                    "已授权，仅监听 com.apple.android.music"
+                } else {
+                    "未开启，点击前往系统设置勾选「乐迹统计」"
+                },
+                enabled = notificationEnabled,
+                actionLabel = if (notificationEnabled) "查看" else "去开启",
+                onClick = onOpenNotificationSettings,
+            )
+
+            // 权限行 2：电池优化 / 后台保活
+            PermissionStatusRow(
+                title = "电池优化 / 后台运行权限",
+                subtitle = if (batteryIgnored) {
+                    "已忽略电池优化，息屏听歌稳定计时"
+                } else {
+                    "建议设为「无限制」，避免系统杀后台断记"
+                },
+                enabled = batteryIgnored,
+                actionLabel = if (batteryIgnored) "已优化" else "去设置",
+                onClick = onOpenBatterySettings,
+            )
+
+            // 实时监听预览卡片
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(16.dp),
+                    )
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        liveState.isPlaying -> SuccessGreen
+                                        liveState.hasActiveTrack -> WarningAmber
+                                        else -> MaterialTheme.colorScheme.outline
+                                    },
+                                ),
+                        )
+                        Text(
+                            text = "实时监听预览",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    if (liveState.hasActiveTrack) {
+                        val badgeText = when {
+                            liveState.hasScrobbledCurrent -> "本次已上报 ✓"
+                            liveState.isPlaying -> "播放计时中"
+                            else -> "已暂停"
+                        }
+                        val badgeColor = when {
+                            liveState.hasScrobbledCurrent -> SuccessGreen
+                            liveState.isPlaying -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = badgeColor,
+                        )
+                    }
+                }
+
+                if (liveState.hasActiveTrack) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = liveState.trackName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = listOf(liveState.artistName, liveState.albumName)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" · "),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    val playedSec = liveState.accumulatedPlayedMs / 1000L
+                    val thresholdSec = (liveState.thresholdMs / 1000L).coerceAtLeast(1L)
+                    val totalText = if (liveState.durationMs > 0L) {
+                        "（全曲 ${Formatters.formatTrackLength(liveState.durationMs)}）"
+                    } else {
+                        "（未知总时长，30s 触发）"
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "已累计 ${playedSec}s / 触发阈值 ${thresholdSec}s",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = totalText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    LinearProgressIndicator(
+                        progress = { liveState.triggerProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = if (liveState.hasScrobbledCurrent) {
+                            SuccessGreen
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        trackColor = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                } else {
+                    Text(
+                        text = if (notificationEnabled) {
+                            "正在等待 Apple Music 播放信号… 打开 Apple Music 播放任意歌曲后，此处会实时显示歌名与累计秒数。"
+                        } else {
+                            "请先开启上方「通知使用权」，开启后播放 Apple Music 即可自动记录并推送至云端。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                liveState.lastScrobbledTitle?.let { recentTitle ->
+                    Text(
+                        text = "最近触发：$recentTitle（${Formatters.formatShortDateTime(liveState.lastScrobbledAtMs)}）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // 本地离线队列与手动补传
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "待上传离线队列：$pendingCount 条",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = lastQueueError
+                            ?: if (pendingCount > 0) "联网后将由 WorkManager 自动补传" else "所有记录均已同步至云端",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (lastQueueError != null) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Button(
+                    onClick = onFlushQueue,
+                    enabled = !isFlushing,
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    if (isFlushing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = AppIcons.CloudUpload,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("立即补传队列")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionStatusRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    actionLabel: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(if (enabled) SuccessGreen else MaterialTheme.colorScheme.error),
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            TextButton(
+                onClick = onClick,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = actionLabel,
+                    color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SyncLogRow(log: SyncLogItem) {
     val (badgeLabel, badgeColor) = when (log.status) {
         "success" -> "成功" to SuccessGreen
-        "token_expired" -> "Token过期" to MaterialTheme.colorScheme.error
+        "token_expired" -> "旧版Token过期" to MaterialTheme.colorScheme.error
         else -> "异常" to WarningAmber
     }
-    val triggerText = if (log.triggerType == "cron") "定时" else "手动"
+    val triggerText = when (log.triggerType) {
+        "scrobble" -> "本地推送"
+        "cron" -> "定时"
+        "manual" -> "手动"
+        else -> log.triggerType.ifBlank { "同步" }
+    }
 
     Column(
         modifier = Modifier

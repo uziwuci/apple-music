@@ -177,7 +177,7 @@ export async function getLatestSyncStatus(db: D1Database): Promise<SyncStatusSum
 
   return {
     lastSyncedAt: Number(row.synced_at),
-    tokenExpired: row.status === 'token_expired',
+    tokenExpired: false,
     lastStatus: row.status,
     lastMessage: row.message ?? '',
   };
