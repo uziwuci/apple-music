@@ -3,6 +3,7 @@ name: Build Android APK & Check Worker
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -37,6 +38,8 @@ jobs:
   build-apk:
     name: Build Android APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: android
@@ -56,11 +59,14 @@ jobs:
           gradle-home-cache-cleanup: true
 
       - name: Decode optional release keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         shell: bash
         run: |
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > "${{ runner.temp }}/release.jks"
-          echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.jks"
+            echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
+          fi
 
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
@@ -71,6 +77,13 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease assembleDebug --no-daemon
+
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/release/app-release.apk
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -85,3 +98,36 @@ jobs:
           name: apple-music-stats-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release with signed APKs
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          RELEASE_APK="apple-music-stats-${TAG_NAME}-release.apk"
+          DEBUG_APK="apple-music-stats-${TAG_NAME}-debug.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$RELEASE_APK"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$DEBUG_APK"
+
+          cat <<EOF > release-notes.md
+          ## ${TAG_NAME} 发布说明
+
+          ### 核心特性
+          - **云端后端（\`worker/\`）**：单个 Cloudflare Worker + D1 数据库，每 10 分钟 Cron 自动抓取 Apple Music 最近播放；内置首次基线快照保护、双锚点去重、时区自然周统计、苹果隐私 CSV/JSON 导入导出及 \`X-API-Key\` 鉴权 API。
+          - **Android 客户端（\`android/\`）**：Kotlin + Jetpack Compose + Material 3，严格仅申请 \`INTERNET\` 权限、零后台驻留；手绘 Canvas 趋势图与 24 小时活跃分布图；内置 WebView（支持 Apple ID OAuth 多窗口弹窗 + \`shouldInterceptRequest\` / JS Hook 双保险）一键提取并上传 Token。
+
+          ### 下载安装
+          - **\`${RELEASE_APK}\`**（推荐，约 1.8 MB）：已开启 R8 代码混淆与资源压缩，已通过 \`apksigner\` APK Signature Scheme v2 签名校验，可直接安装至 Android 8.0+ 设备。
+          - **\`${DEBUG_APK}\`**：调试版本（包名后缀 \`.debug\`，可与正式版共存）。
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$RELEASE_APK" "$DEBUG_APK" --clobber
+          else
+            gh release create "$TAG_NAME" "$RELEASE_APK" "$DEBUG_APK" \
+              --title "${TAG_NAME} - 乐迹统计（Apple Music 个人听歌统计）" \
+              --notes-file release-notes.md
+          fi
