@@ -11,8 +11,8 @@ crons = ["*/10 * * * *"]
 # 部署前请执行 `npx wrangler d1 create apple-music-stats-db` 并将输出的 database_id 填入下方
 [[d1_databases]]
 binding = "DB"
-database_name = "apple-music-stats-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_name = "apple-music-stats"
+database_id = "043e64ba-5fab-43a5-bf36-db3e1c540898"
 
 # 安全提示：
 # 请勿在此文件中明文写入 API_SECRET，请使用以下命令安全写入 Cloudflare Secret：
